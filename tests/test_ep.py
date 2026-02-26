@@ -68,7 +68,7 @@ def init_tensor(
         # ], device="cuda")
         selected_experts = torch.randperm(num_of_experts, device="cuda")[:topk]
         topk_idx[i, :] = selected_experts.to(torch.int64)
-        topk_weights[i, :] = torch.ones(topk, device="cuda", dtype=torch.float32)
+        topk_weights[i, :] = torch.randn(topk, device="cuda", dtype=torch.float32)
         routing_map[i, selected_experts] = True
         probs[i, selected_experts] = topk_weights[i, :]
 
@@ -77,40 +77,45 @@ def init_tensor(
 
 
 def run_mlp(buffer, hidden, probs, routing_map):
-        (
-            dispatched_hidden,
-            dispatched_probs,
-            dispatched_scaling_factor,
-            handle,
-        ) = buffer.dispatch(
-            hidden=hidden,
-            scaling_factor=None,
-            probs=probs,
-            routing_map=routing_map,
-            num_of_experts=NUM_OF_EXPERTS,
-        )
+    # Dispatch
+    (
+        dispatched_hidden,
+        dispatched_probs,
+        dispatched_scaling_factor,
+        handle,
+    ) = buffer.dispatch(
+        hidden=hidden,
+        scaling_factor=None,
+        probs=probs,
+        routing_map=routing_map,
+        num_of_experts=NUM_OF_EXPERTS,
+    )
 
-        _, _, _, num_dispatched_tokens, local_expert_routing_map, _, _ = handle
-        num_dispatched_tokens = num_dispatched_tokens.cpu()
-        local_expert_routing_map = local_expert_routing_map[
-            : num_dispatched_tokens.item()
-        ]
-        # Simulate the permute and expert and unpermute. The expert is identity op
-        copy_times = local_expert_routing_map.sum(dim=1)
-        dispatched_hidden = dispatched_hidden.to(torch.bfloat16)
-        # The combine only support bf16
-        hidden_to_combine = dispatched_hidden * copy_times.unsqueeze(1)
-        probs_to_combine = dispatched_probs
+    _, _, _, num_dispatched_tokens, local_expert_routing_map, _, _ = handle
+    num_dispatched_tokens = num_dispatched_tokens.cpu()
+    local_expert_routing_map = local_expert_routing_map[
+        : num_dispatched_tokens.item()
+    ]
+    # Simulate the permute and expert and unpermute. The expert is identity op
+    copy_times = local_expert_routing_map.sum(dim=1)
+    dispatched_hidden = dispatched_hidden.to(torch.bfloat16)
+    hidden_to_combine = dispatched_hidden * copy_times.unsqueeze(1)
+    probs_to_combine = dispatched_probs
 
-        # The check for the combine
-        combined_hidden, combined_probs = buffer.combine(
-            hidden_to_combine, probs_to_combine, handle
-        )
+    print_in_order(f'[rank {dist.get_rank()}] Routing map:\n{routing_map}')
+    print_in_order(f'[rank {dist.get_rank()}] probs:\n{probs}')
+    print_in_order(f'[rank {dist.get_rank()}] dispatched hidden: {dispatched_hidden.shape}')
+    print_in_order(f'[rank {dist.get_rank()}] dispatched probs:\n{dispatched_probs}')
 
-        # The reconstucted value should be TOPK times larger than the input hidden
-        combined_hidden = combined_hidden / TOPK
+    # The check for the combine
+    combined_hidden, combined_probs = buffer.combine(
+        hidden_to_combine, probs_to_combine, handle
+    )
 
-        return combined_hidden
+    # The reconstucted value should be TOPK times larger than the input hidden
+    combined_hidden = combined_hidden / TOPK
+
+    return combined_hidden
 
 def test_ep(group):
 

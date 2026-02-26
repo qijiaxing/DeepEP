@@ -202,10 +202,14 @@ HybridEPBuffer::dispatch(HybridEpConfigInstance config,
   args.num_of_tokens_per_rank = num_of_tokens_per_rank;
   args.enable_permute = false;
   args.stream = at::cuda::getCurrentCUDAStream();
-  
+
   // Run the full dispatch operation
   config.forward_dispatch_api = with_probs;
+
+  // JQ: Dispatch Pre
   executor.dispatch_preprocess(config, args);
+
+  // JQ: Dispatch Core
   if(config.token_data_type == APP_TOKEN_DATA_TYPE::UINT8) {
     executor.dispatch_core<uint8_t>(config, args);
   } else if (config.token_data_type == APP_TOKEN_DATA_TYPE::UINT16) {
@@ -213,6 +217,9 @@ HybridEPBuffer::dispatch(HybridEpConfigInstance config,
   }else {
     throw std::runtime_error("Invalid token data type:" +  std::to_string(static_cast<int>(config.token_data_type)));
   }
+
+  // JQ: Dispatch Post. Use another stream for better D2D perf
+  args.stream = at::cuda::getStreamFromPool();
   auto [dispatched_tokens, dispatched_probs, dispatched_scaling_factor] = executor.dispatch_postprocess(config, args);
 
   return std::make_tuple(dispatched_tokens, dispatched_probs, dispatched_scaling_factor);

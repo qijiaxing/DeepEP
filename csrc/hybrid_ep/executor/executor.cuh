@@ -3,6 +3,8 @@
 
 #pragma once
 #include <ATen/cuda/CUDAContext.h>
+// JQ: dispatch core event, used by core and post
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/util/Optional.h>
 #include <torch/torch.h>
 
@@ -122,5 +124,8 @@ private:
     InterNodeDispatchBuffers *inter_node_dispatch_buffers = nullptr;
     InterNodeCombineBuffers *inter_node_combine_buffers = nullptr;
 #endif
+
+    // JQ: dispatch core event, used by core and post
+    at::cuda::CUDAEvent dispatch_core_event;
 };
 

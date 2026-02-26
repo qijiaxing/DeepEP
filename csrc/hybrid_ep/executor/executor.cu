@@ -5,7 +5,7 @@
 #include <vector>
 #include <cstdint>
 
-Executor::Executor(int local_rank, int node_rank, std::string base_path, std::string comm_id, bool load_cached_kernels, bool enable_custom_allgather) : local_rank(local_rank), node_rank(node_rank), kernel_cache(node_rank, local_rank, base_path, comm_id, load_cached_kernels), enable_custom_allgather(enable_custom_allgather) {}  
+Executor::Executor(int local_rank, int node_rank, std::string base_path, std::string comm_id, bool load_cached_kernels, bool enable_custom_allgather) : local_rank(local_rank), node_rank(node_rank), kernel_cache(node_rank, local_rank, base_path, comm_id, load_cached_kernels), enable_custom_allgather(enable_custom_allgather) {}
 
 void Executor::set_intra_node_buffers(IntraNodeDispatchBuffers *intra_node_dispatch_buffers, IntraNodeCombineBuffers *intra_node_combine_buffers) {
     this->intra_node_dispatch_buffers = intra_node_dispatch_buffers;
@@ -237,6 +237,9 @@ void Executor::dispatch_core(HybridEpConfigInstance config, DispatchArgs& args) 
     // Launch kernel
     kernel_cache.run_dispatch_kernel<DType>(config, param, args.stream);
     nvtxRangePop();  // End of dispatch_core nvtx range
+
+    // JQ: record dispatch core event on current stream (should be args.stream)
+    dispatch_core_event.record(at::cuda::getCurrentCUDAStream());
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor> >
@@ -285,6 +288,9 @@ Executor::dispatch_postprocess(HybridEpConfigInstance config, DispatchArgs& args
             throw std::runtime_error("Unsupported token data type: " + type_to_string(config.token_data_type));
         }
     }else {
+        // JQ: wait until dispatch core finish (args.stream is a cudaStream_t)
+        C10_CUDA_CHECK(cudaStreamWaitEvent(args.stream, dispatch_core_event.event()));
+
         // D2D copy the result to the pytorch tensor
         int num_dispatched_tokens = 0;
         if (args.num_dispatched_tokens >= 0) {
@@ -298,32 +304,34 @@ Executor::dispatch_postprocess(HybridEpConfigInstance config, DispatchArgs& args
             torch::dtype(args.hidden.dtype()).device(torch::kCUDA)
         );
         auto res_sz = static_cast<size_t>(num_dispatched_tokens) * config.hidden_dim * sizeof_token_data_type;
+        
         CUDA_CHECK(cudaMemcpyAsync(dispatched_tokens.data_ptr(), intra_node_dispatch_buffers->expert_output_token, res_sz, cudaMemcpyDeviceToDevice, args.stream));
 
+	    // JQ: Copy probs
         if(config.forward_dispatch_api) {
             dispatched_probs = torch::empty({num_dispatched_tokens,
                 config.num_of_experts_per_rank * config.num_of_ranks_per_node},
                             torch::dtype(torch::kFloat32).device(torch::kCUDA));
             auto probs_sz = static_cast<size_t>(num_dispatched_tokens) * config.num_of_experts_per_rank * config.num_of_ranks_per_node * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(dispatched_probs.value().data_ptr<float>(),
-                intra_node_dispatch_buffers->expert_output_prob,
-                probs_sz, cudaMemcpyDeviceToDevice, args.stream));
+            CUDA_CHECK(cudaMemcpyAsync(dispatched_probs.value().data_ptr<float>(), intra_node_dispatch_buffers->expert_output_prob, probs_sz, cudaMemcpyDeviceToDevice, args.stream));
         }
 
+	    // JQ: Copy scales for tokens in fp8 type
         if(config.token_data_type == APP_TOKEN_DATA_TYPE::UINT8) {
             dispatched_scaling_factor = torch::empty({
                     num_dispatched_tokens, 
                     config.hidden_dim / 128}, 
                     torch::dtype(torch::kFloat32).device(torch::kCUDA));
             auto scaling_factor_sz = static_cast<size_t>(num_dispatched_tokens) * config.hidden_dim / 128 * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(dispatched_scaling_factor.value().data_ptr<float>(),
-                intra_node_dispatch_buffers->expert_output_scaling_factor,
-                scaling_factor_sz, cudaMemcpyDeviceToDevice, args.stream));
+            CUDA_CHECK(cudaMemcpyAsync(dispatched_scaling_factor.value().data_ptr<float>(), intra_node_dispatch_buffers->expert_output_scaling_factor, scaling_factor_sz, cudaMemcpyDeviceToDevice, args.stream));
         }
+        
     }
 
     nvtxRangePop();  // End of dispatch_postprocess nvtx range
     return std::make_tuple(dispatched_tokens, dispatched_probs, dispatched_scaling_factor);
+
+    // TODO(JQ) return an event?
 }
 
 void Executor::combine_preprocess(HybridEpConfigInstance config, CombineArgs& args) {
